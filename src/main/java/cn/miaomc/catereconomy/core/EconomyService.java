@@ -288,6 +288,38 @@ public final class EconomyService {
         return track(cur, from, to, submit(storage, () -> storage.transfer(cur, from, to, credit, tax, rules, server)));
     }
 
+    // ---------------------------------------------------------------- 带幂等键的变动（tg-bank）
+
+    public CompletableFuture<Change> depositIdem(CurrencyDef cur, Account acc, long amount, String actor, String idem) {
+        SqlStorage storage = storages.get(cur.storage);
+        return track(cur, acc, null, submit(storage, () -> storage.depositIdem(cur, acc, amount, server, actor, idem)));
+    }
+
+    public CompletableFuture<Change> withdrawIdem(CurrencyDef cur, Account acc, long amount, String actor, String idem) {
+        SqlStorage storage = storages.get(cur.storage);
+        return track(cur, acc, null, submit(storage, () -> storage.withdrawIdem(cur, acc, amount, server, actor, idem)));
+    }
+
+    public CompletableFuture<Change> transferIdem(CurrencyDef cur, Account from, Account to, long credit, long fee, String actor, String idem) {
+        SqlStorage storage = storages.get(cur.storage);
+        return track(cur, from, to, submit(storage, () -> storage.transferIdem(cur, from, to, credit, fee, server, actor, idem)));
+    }
+
+    public CompletableFuture<Change> transferAllIdem(CurrencyDef cur, Account from, Account to, String actor, String idem) {
+        SqlStorage storage = storages.get(cur.storage);
+        return track(cur, from, to, submit(storage, () -> storage.transferAllIdem(cur, from, to, server, actor, idem)));
+    }
+
+    public CompletableFuture<Record> byIdem(CurrencyDef cur, String idem) {
+        SqlStorage storage = storages.get(cur.storage);
+        return submit(storage, () -> storage.byIdem(cur.id, idem));
+    }
+
+    /** 名字以 # 开头的账户是插件用的系统账户（如本岛账户），不进排行、不能被玩家转账或查询。 */
+    public static boolean isSystemName(String name) {
+        return name != null && name.startsWith("#");
+    }
+
     /** 记录玩家 IP 到所有在用的存储，供同 IP 判断使用。 */
     public void recordIp(UUID uuid, String ip) {
         for (SqlStorage storage : storages.values()) {
@@ -391,6 +423,10 @@ public final class EconomyService {
     private CompletableFuture<Change> track(CurrencyDef cur, Account main, Account other, CompletableFuture<Change> future) {
         return future.thenApply(
                 change -> {
+                    if (change.ok() && change.replayed) {
+                        // 重放：流水里的余额是当时的，不能拿来覆盖缓存
+                        return change;
+                    }
                     if (change.ok()) {
                         Map<String, Long> m = cache.get(main.uuid);
                         if (m != null) m.put(cur.id, change.balance);

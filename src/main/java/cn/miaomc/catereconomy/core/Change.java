@@ -27,17 +27,37 @@ public final class Change {
     public final long fee;
     /** 触发每日限制时，当天还剩的额度（金额或次数）。 */
     public final long remaining;
+    /** 实际变动的金额（transferAll 时为实际转出的余额；其他情况为请求的金额）。 */
+    public final long amount;
+    /** 带幂等键的调用：这个幂等键之前已经生效过，本次没有做任何变动。 */
+    public final boolean replayed;
 
     public Change(Status status, long balance, long otherBalance, long fee) {
         this(status, balance, otherBalance, fee, 0);
     }
 
     public Change(Status status, long balance, long otherBalance, long fee, long remaining) {
+        this(status, balance, otherBalance, fee, remaining, 0, false);
+    }
+
+    public Change(Status status, long balance, long otherBalance, long fee, long remaining, long amount, boolean replayed) {
         this.status = status;
         this.balance = balance;
         this.otherBalance = otherBalance;
         this.fee = fee;
         this.remaining = remaining;
+        this.amount = amount;
+        this.replayed = replayed;
+    }
+
+    /** 成功的变动，带实际金额。 */
+    public static Change done(long balance, long otherBalance, long fee, long amount) {
+        return new Change(Status.OK, balance, otherBalance, fee, 0, amount, false);
+    }
+
+    /** 幂等键已生效过：按那条流水返回，不做变动。 */
+    public static Change replay(Record r) {
+        return new Change(Status.OK, r.balanceAfter, r.otherBalanceAfter, r.fee, 0, r.amount, true);
     }
 
     public static Change of(Status status) {

@@ -103,6 +103,10 @@ final class Commands implements TabExecutor {
             sender.sendMessage(m.get("no-permission"));
             return;
         }
+        if (target != null && EconomyService.isSystemName(target) && !sender.hasPermission("catereconomy.admin.eco")) {
+            sender.sendMessage(m.get("player-not-found", "player", target));
+            return;
+        }
         if (target == null && !(sender instanceof Player)) {
             sender.sendMessage(m.get("usage-money"));
             return;
@@ -186,6 +190,10 @@ final class Commands implements TabExecutor {
         String targetName = args[0];
         if (targetName.equalsIgnoreCase(player.getName())) {
             sender.sendMessage(m.get("pay-self"));
+            return;
+        }
+        if (EconomyService.isSystemName(targetName)) {
+            sender.sendMessage(m.get("player-not-found", "player", targetName));
             return;
         }
         // /pay <玩家> 打开选货币菜单；/pay <玩家> <货币> 直接打开选金额菜单
@@ -685,6 +693,10 @@ final class Commands implements TabExecutor {
             sender.sendMessage(m.get("no-permission"));
             return;
         }
+        if (target != null && EconomyService.isSystemName(target) && !sender.hasPermission("catereconomy.admin.eco")) {
+            sender.sendMessage(m.get("player-not-found", "player", target));
+            return;
+        }
         if (target == null && !(sender instanceof Player)) {
             sender.sendMessage(m.get("usage-paylog"));
             return;
@@ -720,6 +732,24 @@ final class Commands implements TabExecutor {
         CurrencyDef cur = s.configured(r.currency);
         String amount = cur == null ? String.valueOf(r.amount) : cur.format(r.amount);
         String time = fmt.format(new Date(r.time));
+        if (r.type == Record.Type.PLUGIN_TRANSFER) {
+            boolean outgoing = viewer.uuid.equals(r.uuid);
+            long balance = outgoing ? r.balanceAfter : r.otherBalanceAfter;
+            return m.raw(
+                    outgoing ? "log-plugin-transfer-out" : "log-plugin-transfer-in",
+                    "time",
+                    time,
+                    "amount",
+                    amount,
+                    "fee",
+                    cur == null || r.fee == 0 ? "" : m.raw("log-fee", "fee", cur.format(r.fee)),
+                    "balance",
+                    cur == null ? String.valueOf(balance) : cur.format(balance),
+                    "actor",
+                    r.actor,
+                    "server",
+                    r.server);
+        }
         if (r.type == Record.Type.PAY) {
             boolean outgoing = viewer.uuid.equals(r.uuid);
             String fee = cur == null || r.fee == 0 ? "" : m.raw("log-fee", "fee", cur.format(r.fee));

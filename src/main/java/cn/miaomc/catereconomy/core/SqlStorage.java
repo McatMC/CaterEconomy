@@ -140,8 +140,49 @@ public final class SqlStorage {
                             s.executeUpdate("CREATE INDEX IF NOT EXISTS " + ips + "_ip ON " + ips + " (ip)");
                         }
                     }
+                    migrateIdem(c);
                     return null;
                 });
+    }
+
+    /**
+     * 流水表加幂等键列与唯一索引（tg-bank）。已存在则跳过，可重复执行；旧版本插件读写时忽略这一列。
+     * 唯一索引允许多个 NULL（没有幂等键的旧流水和普通流水）。
+     */
+    void migrateIdem(Connection c) throws SQLException {
+        if (!hasColumn(c, records, "idem")) {
+            try (Statement s = c.createStatement()) {
+                s.executeUpdate("ALTER TABLE " + q(records) + " ADD COLUMN idem VARCHAR(64)" + (def.type == StorageDef.Type.MYSQL ? " NULL" : ""));
+            }
+        }
+        if (def.type == StorageDef.Type.MYSQL) {
+            if (!hasIndex(c, records, "idx_idem")) {
+                try (Statement s = c.createStatement()) {
+                    s.executeUpdate("CREATE UNIQUE INDEX idx_idem ON " + q(records) + " (idem)");
+                }
+            }
+        } else {
+            try (Statement s = c.createStatement()) {
+                s.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS " + records + "_idem ON " + records + " (idem)");
+            }
+        }
+    }
+
+    private static boolean hasColumn(Connection c, String table, String column) throws SQLException {
+        java.sql.DatabaseMetaData md = c.getMetaData();
+        for (String t : new String[] {table, table.toUpperCase(java.util.Locale.ROOT)}) {
+            try (ResultSet rs = md.getColumns(c.getCatalog(), null, t, null)) {
+                while (rs.next()) if (column.equalsIgnoreCase(rs.getString("COLUMN_NAME"))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasIndex(Connection c, String table, String index) throws SQLException {
+        try (ResultSet rs = c.getMetaData().getIndexInfo(c.getCatalog(), null, table, false, false)) {
+            while (rs.next()) if (index.equalsIgnoreCase(rs.getString("INDEX_NAME"))) return true;
+        }
+        return false;
     }
 
     public void close() {
@@ -234,7 +275,8 @@ public final class SqlStorage {
                     try (PreparedStatement ps =
                             c.prepareStatement(
                                     "SELECT name, balance FROM " + q(balances)
-                                            + " WHERE currency = ? AND balance > 0 ORDER BY balance DESC, name_lower ASC LIMIT ? OFFSET ?")) {
+                                            + " WHERE currency = ? AND balance > 0 AND name NOT LIKE '#%'"
+                                            + " ORDER BY balance DESC, name_lower ASC LIMIT ? OFFSET ?")) {
                         ps.setString(1, currency);
                         ps.setInt(2, limit);
                         ps.setInt(3, offset);
@@ -384,6 +426,150 @@ public final class SqlStorage {
                     log(c, cur.id, Record.Type.PAY, from, to, credit, fee, fromAfter, toAfter, server, from.name);
                     return new Change(Change.Status.OK, fromAfter, toAfter, fee);
                 });
+    }
+
+    // ---------------------------------------------------------------- 带幂等键的变动（tg-bank）
+
+    /** 按幂等键查流水；没有返回 null。currency 为 null 时不限货币。 */
+    public Record byIdem(String currency, String idem) throws SQLException {
+        return work(c -> findIdem(c, currency, idem));
+    }
+
+    private Record findIdem(Connection c, String currency, String idem) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT * FROM " + q(records) + " WHERE idem = ?")) {
+            ps.setString(1, idem);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                Record r = readRecord(rs);
+                return currency == null || currency.equals(r.currency) ? r : null;
+            }
+        }
+    }
+
+    /**
+     * 带幂等键执行一次变动：事务开头按幂等键查流水，已存在就不做任何变动、按那条流水返回（replayed）；
+     * 插入流水时撞唯一索引（另一线程或另一子服同时用了同一个键）→ 整个事务回滚后再查一次，按已存在处理。
+     */
+    private Change idempotent(String currency, String idem, SqlWork<Change> body) throws SQLException {
+        if (idem == null || idem.isEmpty() || idem.length() > 64) throw new SQLException("幂等键无效：" + idem);
+        try {
+            return transaction(
+                    c -> {
+                        Record done = findIdem(c, null, idem);
+                        if (done != null) {
+                            if (!currency.equals(done.currency)) return Change.of(Change.Status.ERROR);
+                            return Change.replay(done);
+                        }
+                        return body.run(c);
+                    });
+        } catch (SQLException e) {
+            Record done = work(c -> findIdem(c, null, idem));
+            if (done != null && currency.equals(done.currency)) return Change.replay(done);
+            throw e;
+        }
+    }
+
+    public Change depositIdem(CurrencyDef cur, Account acc, long amount, String server, String actor, String idem) throws SQLException {
+        if (amount <= 0) return Change.of(Change.Status.ERROR);
+        return idempotent(
+                cur.id,
+                idem,
+                c -> {
+                    ensure(c, cur, acc);
+                    if (!add(c, cur, acc, amount)) return Change.of(Change.Status.MAX_EXCEEDED);
+                    long after = read(c, cur.id, acc.uuid);
+                    log(c, cur.id, Record.Type.PLUGIN_DEPOSIT, acc, null, amount, 0, after, 0, server, actor, idem);
+                    return Change.done(after, 0, 0, amount);
+                });
+    }
+
+    public Change withdrawIdem(CurrencyDef cur, Account acc, long amount, String server, String actor, String idem) throws SQLException {
+        if (amount <= 0) return Change.of(Change.Status.ERROR);
+        return idempotent(
+                cur.id,
+                idem,
+                c -> {
+                    ensure(c, cur, acc);
+                    if (!subtract(c, cur, acc, amount)) return new Change(Change.Status.INSUFFICIENT, read(c, cur.id, acc.uuid), 0, 0);
+                    long after = read(c, cur.id, acc.uuid);
+                    log(c, cur.id, Record.Type.PLUGIN_WITHDRAW, acc, null, amount, 0, after, 0, server, actor, idem);
+                    return Change.done(after, 0, 0, amount);
+                });
+    }
+
+    /**
+     * 插件转账：from 扣 credit + fee，to 收 credit，fee 销毁；一条 PLUGIN_TRANSFER 流水。不做每日接收上限与同 IP 检查
+     * （那些只属于玩家 /pay）。
+     */
+    public Change transferIdem(CurrencyDef cur, Account from, Account to, long credit, long fee, String server, String actor, String idem)
+            throws SQLException {
+        if (from.uuid.equals(to.uuid)) return Change.of(Change.Status.SELF);
+        if (credit <= 0 || fee < 0) return Change.of(Change.Status.ERROR);
+        final long cost;
+        try {
+            cost = Math.addExact(credit, fee);
+        } catch (ArithmeticException e) {
+            return Change.of(Change.Status.INSUFFICIENT);
+        }
+        return idempotent(
+                cur.id,
+                idem,
+                c -> {
+                    ensure(c, cur, from);
+                    ensure(c, cur, to);
+                    boolean senderFirst = from.uuid.toString().compareTo(to.uuid.toString()) < 0;
+                    if (senderFirst) {
+                        if (!subtract(c, cur, from, cost)) return new Change(Change.Status.INSUFFICIENT, read(c, cur.id, from.uuid), 0, fee);
+                        if (!add(c, cur, to, credit)) return Change.of(Change.Status.MAX_EXCEEDED);
+                    } else {
+                        if (!add(c, cur, to, credit)) return Change.of(Change.Status.MAX_EXCEEDED);
+                        if (!subtract(c, cur, from, cost)) return new Change(Change.Status.INSUFFICIENT, read(c, cur.id, from.uuid), 0, fee);
+                    }
+                    long fromAfter = read(c, cur.id, from.uuid);
+                    long toAfter = read(c, cur.id, to.uuid);
+                    log(c, cur.id, Record.Type.PLUGIN_TRANSFER, from, to, credit, fee, fromAfter, toAfter, server, actor, idem);
+                    return Change.done(fromAfter, toAfter, fee, credit);
+                });
+    }
+
+    /** 把 from 的全部余额转给 to（同一事务）；余额为 0 时也记一条金额 0 的流水，保证幂等。 */
+    public Change transferAllIdem(CurrencyDef cur, Account from, Account to, String server, String actor, String idem) throws SQLException {
+        if (from.uuid.equals(to.uuid)) return Change.of(Change.Status.SELF);
+        return idempotent(
+                cur.id,
+                idem,
+                c -> {
+                    ensure(c, cur, from);
+                    ensure(c, cur, to);
+                    long all = lockRead(c, cur.id, from.uuid);
+                    if (all > 0) {
+                        boolean senderFirst = from.uuid.toString().compareTo(to.uuid.toString()) < 0;
+                        if (senderFirst) {
+                            if (!subtract(c, cur, from, all)) return new Change(Change.Status.INSUFFICIENT, read(c, cur.id, from.uuid), 0, 0);
+                            if (!add(c, cur, to, all)) return Change.of(Change.Status.MAX_EXCEEDED);
+                        } else {
+                            if (!add(c, cur, to, all)) return Change.of(Change.Status.MAX_EXCEEDED);
+                            if (!subtract(c, cur, from, all)) return new Change(Change.Status.INSUFFICIENT, read(c, cur.id, from.uuid), 0, 0);
+                        }
+                    }
+                    long fromAfter = read(c, cur.id, from.uuid);
+                    long toAfter = read(c, cur.id, to.uuid);
+                    log(c, cur.id, Record.Type.PLUGIN_TRANSFER, from, to, Math.max(0, all), 0, fromAfter, toAfter, server, actor, idem);
+                    return Change.done(fromAfter, toAfter, 0, Math.max(0, all));
+                });
+    }
+
+    /** 读余额；MySQL 下加行锁（SELECT ... FOR UPDATE），保证读到的余额在本事务内不变。 */
+    private long lockRead(Connection c, String currency, UUID uuid) throws SQLException {
+        String sql = "SELECT balance FROM " + q(balances) + " WHERE currency = ? AND uuid = ?"
+                + (def.type == StorageDef.Type.MYSQL ? " FOR UPDATE" : "");
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, currency);
+            ps.setString(2, uuid.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0;
+            }
+        }
     }
 
     /** 记录玩家使用的 IP（进服时调用）。 */
@@ -605,10 +791,29 @@ public final class SqlStorage {
             String server,
             String actor)
             throws SQLException {
+        log(c, currency, type, acc, other, amount, fee, after, otherAfter, server, actor, null);
+    }
+
+    private void log(
+            Connection c,
+            String currency,
+            Record.Type type,
+            Account acc,
+            Account other,
+            long amount,
+            long fee,
+            long after,
+            long otherAfter,
+            String server,
+            String actor,
+            String idem)
+            throws SQLException {
         try (PreparedStatement ps =
                 c.prepareStatement(
                         "INSERT INTO " + q(records) + " (time, currency, type, uuid, name, other_uuid, other_name, amount, fee,"
-                                + " balance_after, other_balance_after, server, actor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                                + " balance_after, other_balance_after, server, actor"
+                                + (idem == null ? "" : ", idem") + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+                                + (idem == null ? "" : ", ?") + ")")) {
             ps.setLong(1, System.currentTimeMillis());
             ps.setString(2, currency);
             ps.setString(3, type.name());
@@ -622,6 +827,7 @@ public final class SqlStorage {
             ps.setLong(11, otherAfter);
             ps.setString(12, cut(server));
             ps.setString(13, cut(actor));
+            if (idem != null) ps.setString(14, idem);
             ps.executeUpdate();
         }
     }
@@ -648,7 +854,16 @@ public final class SqlStorage {
                 rs.getLong("balance_after"),
                 rs.getLong("other_balance_after"),
                 rs.getString("server"),
-                rs.getString("actor"));
+                rs.getString("actor"),
+                optString(rs, "idem"));
+    }
+
+    private static String optString(ResultSet rs, String column) {
+        try {
+            return rs.getString(column);
+        } catch (SQLException e) {
+            return null;
+        }
     }
 
     private Connection borrow() throws SQLException {

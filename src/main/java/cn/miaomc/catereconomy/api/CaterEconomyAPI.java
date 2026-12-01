@@ -5,6 +5,7 @@ import cn.miaomc.catereconomy.core.Change;
 import cn.miaomc.catereconomy.core.CurrencyDef;
 import cn.miaomc.catereconomy.core.EconomyService;
 import cn.miaomc.catereconomy.core.Record;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -69,6 +70,60 @@ public final class CaterEconomyAPI {
         if (cur == null || !s.available(cur)) return failed("货币不可用：" + currency);
         if (amount < 0) return failed("金额不能为负数");
         return s.withdraw(cur, new Account(uuid, name == null ? "" : name), amount, Record.Type.PLUGIN_WITHDRAW, actor);
+    }
+
+    // ---------------------------------------------------------------- 带幂等键（tg-bank）
+
+    /**
+     * 同一事务：从 from 扣 credit + fee，给 to 加 credit，fee 销毁；写一条 PLUGIN_TRANSFER 流水（带幂等键）。
+     * 不做 /pay 的每日接收上限与同 IP 检查。同一个 idem 只生效一次：再次调用不做变动，返回 replayed = true。
+     */
+    public static CompletableFuture<Change> transfer(
+            UUID from, String fromName, UUID to, String toName, String currency, long credit, long fee, String actor, String idem) {
+        EconomyService s = service;
+        CurrencyDef cur = s == null ? null : s.currency(currency);
+        if (cur == null || !s.available(cur)) return failed("货币不可用：" + currency);
+        if (credit <= 0 || fee < 0) return failed("金额无效");
+        return s.transferIdem(cur, new Account(from, nz(fromName)), new Account(to, nz(toName)), credit, fee, actor, idem);
+    }
+
+    /** 同一事务：把 from 的全部余额转给 to；返回的 Change.amount 是实际转出的金额（可能为 0）。 */
+    public static CompletableFuture<Change> transferAll(
+            UUID from, String fromName, UUID to, String toName, String currency, String actor, String idem) {
+        EconomyService s = service;
+        CurrencyDef cur = s == null ? null : s.currency(currency);
+        if (cur == null || !s.available(cur)) return failed("货币不可用：" + currency);
+        return s.transferAllIdem(cur, new Account(from, nz(fromName)), new Account(to, nz(toName)), actor, idem);
+    }
+
+    /** 带幂等键加钱。 */
+    public static CompletableFuture<Change> deposit(UUID uuid, String name, String currency, long amount, String actor, String idem) {
+        EconomyService s = service;
+        CurrencyDef cur = s == null ? null : s.currency(currency);
+        if (cur == null || !s.available(cur)) return failed("货币不可用：" + currency);
+        if (amount <= 0) return failed("金额必须为正数");
+        return s.depositIdem(cur, new Account(uuid, nz(name)), amount, actor, idem);
+    }
+
+    /** 带幂等键扣钱；余额不足时返回 status=INSUFFICIENT，不做变动。 */
+    public static CompletableFuture<Change> withdraw(UUID uuid, String name, String currency, long amount, String actor, String idem) {
+        EconomyService s = service;
+        CurrencyDef cur = s == null ? null : s.currency(currency);
+        if (cur == null || !s.available(cur)) return failed("货币不可用：" + currency);
+        if (amount <= 0) return failed("金额必须为正数");
+        return s.withdrawIdem(cur, new Account(uuid, nz(name)), amount, actor, idem);
+    }
+
+    /** 按幂等键查流水。有 = 那笔变动已经生效（流水与余额变动在同一事务里）；没有 = 没有生效。 */
+    public static CompletableFuture<Optional<Record>> byIdem(String currency, String idem) {
+        EconomyService s = service;
+        CurrencyDef cur = s == null ? null : s.currency(currency);
+        if (cur == null || !s.available(cur)) return failed("货币不可用：" + currency);
+        return s.byIdem(cur, idem).thenApply(Optional::ofNullable);
+    }
+
+    private static String nz(String s) {
+        return s == null ? "" : s;
     }
 
     /** 按货币的 format 显示金额（带颜色代码 &）。 */

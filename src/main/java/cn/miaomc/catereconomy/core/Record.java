@@ -16,7 +16,9 @@ public final class Record {
         PLUGIN_DEPOSIT,
         /** 其他插件通过 CaterEconomyAPI 扣钱。 */
         PLUGIN_WITHDRAW,
-        IMPORT
+        IMPORT,
+        /** 其他插件通过 CaterEconomyAPI 在两个账户之间转账（同一事务，fee 销毁）。 */
+        PLUGIN_TRANSFER
     }
 
     public final long id;
@@ -33,6 +35,8 @@ public final class Record {
     public final long otherBalanceAfter;
     public final String server;
     public final String actor;
+    /** 幂等键（其他插件调用带幂等键的接口时写入）；没有为 null。 */
+    public final String idem;
 
     public Record(
             long id,
@@ -49,6 +53,25 @@ public final class Record {
             long otherBalanceAfter,
             String server,
             String actor) {
+        this(id, time, currency, type, uuid, name, otherUuid, otherName, amount, fee, balanceAfter, otherBalanceAfter, server, actor, null);
+    }
+
+    public Record(
+            long id,
+            long time,
+            String currency,
+            Type type,
+            UUID uuid,
+            String name,
+            UUID otherUuid,
+            String otherName,
+            long amount,
+            long fee,
+            long balanceAfter,
+            long otherBalanceAfter,
+            String server,
+            String actor,
+            String idem) {
         this.id = id;
         this.time = time;
         this.currency = currency;
@@ -63,5 +86,6 @@ public final class Record {
         this.otherBalanceAfter = otherBalanceAfter;
         this.server = server;
         this.actor = actor;
+        this.idem = idem;
     }
 }

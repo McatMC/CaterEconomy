@@ -94,4 +94,6 @@ log-vault-deposit: "&7{time} &a获得 {amount} &7余额 {balance} &8商店@{serv
 log-vault-withdraw: "&7{time} &c消费 {amount} &7余额 {balance} &8商店@{server}"
 log-plugin-deposit: "&7{time} &a获得 {amount} &7余额 {balance} &8{actor}@{server}"
 log-plugin-withdraw: "&7{time} &c消费 {amount} &7余额 {balance} &8{actor}@{server}"
+log-plugin-transfer-out: "&7{time} &c转出 {amount}{fee} &7余额 {balance} &8{actor}@{server}"
+log-plugin-transfer-in: "&7{time} &a转入 {amount} &7余额 {balance} &8{actor}@{server}"
 log-import: "&7{time} &e数据导入 {amount} &8@{server}"
