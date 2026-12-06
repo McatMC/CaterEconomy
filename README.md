@@ -21,6 +21,7 @@ MiaoMC 自用的多货币经济插件。一个 jar 支持任意数量的自定�
 - [从 GemsEconomy 迁移](#从-gemseconomy-迁移)
 - [数据表](#数据表)
 - [常见问题](#常见问题)
+- [1.1.0（tg-bank 分支）](#110tg-bank-分支)
 - [构建](#构建)
 
 ## 兼容版本
@@ -300,6 +301,47 @@ A：Vault 是同步接口，主线程最多等 `vault.timeout-ms` 毫秒。数�
 
 **Q：能不能把喵币换成星币（兑换）？**
 A：当前版本不支持货币兑换。
+
+## 1.1.0（tg-bank 分支）
+
+`tg-bank` 分支在 1.0.0 的基础上为其他插件增加带幂等键的余额变动接口，供 MiaoMC「天工开物」服务器的储蓄所使用。版本号为 1.1.0，构建产物为 `target/CaterEconomy-1.1.0.jar`。上文的 1.0.0 功能保持不变。
+
+### 新增接口
+
+`CaterEconomyAPI` 新增以下方法，都返回 `CompletableFuture`，在存储线程完成：
+
+| 方法 | 说明 |
+|---|---|
+| `deposit(uuid, name, currency, amount, actor, idem)` | 带幂等键加钱，`amount` 须为正数 |
+| `withdraw(uuid, name, currency, amount, actor, idem)` | 带幂等键扣钱；余额不足时返回 `INSUFFICIENT`，不做变动 |
+| `transfer(from, fromName, to, toName, currency, credit, fee, actor, idem)` | 同一事务内从付款方扣 `credit + fee`，收款方加 `credit`，`fee` 直接销毁；`credit` 须为正数、`fee` 不能为负 |
+| `transferAll(from, fromName, to, toName, currency, actor, idem)` | 同一事务内把付款方该货币的全部余额转给收款方；`Change.amount` 为实际转出金额，余额为 0 时也记一条金额 0 的流水 |
+| `byIdem(currency, idem)` | 按幂等键查流水，返回 `Optional<Record>`；有记录即表示那笔变动已生效 |
+
+- **幂等**：同一个幂等键只生效一次。再次调用不做任何变动，返回 `Change.replayed = true`，余额、手续费和金额取自当初那条流水；重放结果不覆盖余额缓存。同一个键被另一线程或另一子服同时使用时，撞唯一索引的一方整笔回滚后按重放处理。幂等键长度须为 1～64，已用于其他货币的键返回 `ERROR`。
+- `Change` 新增 `amount`（实际变动金额）与 `replayed` 字段。
+- 插件转账不做 `/pay` 的转账税、每日接收上限与同 IP 检查；付款方与收款方相同时返回 `SELF`，金额相加溢出时返回 `INSUFFICIENT`。
+
+### 流水
+
+- 新增流水类型 `PLUGIN_TRANSFER`，`Record` 新增 `idem` 字段（没有幂等键时为 null）。
+- `/paylog` 对插件转账按付款方或收款方分别显示「转出」「转入」，转出带手续费；文字为 `messages.yml` 新增的 `log-plugin-transfer-out`、`log-plugin-transfer-in`。
+
+### 数据表变化
+
+启动时自动为 `records` 表增加 `idem VARCHAR(64)` 列和唯一索引（MySQL 为 `idx_idem`，SQLite 为 `<表名>_idem`）。迁移可重复执行，已存在时跳过；唯一索引允许多个 NULL，旧流水和不带幂等键的流水不受影响。
+
+### 系统账户
+
+名称以 `#` 开头的账户视为插件使用的系统账户：
+
+- 不进入 `/baltop` 与排行变量。
+- 不能作为 `/pay` 的收款人，按「找不到玩家」处理。
+- 没有 `catereconomy.admin.eco` 权限时，不能用 `/money`、`/paylog` 查询。
+
+### 测试
+
+`IdempotentTest` 覆盖：同一幂等键只生效一次、并发使用同一幂等键只生效一次、余额不足时不做变动、非法金额与溢出、并发加钱后的 `transferAll`、系统账户不进排行、在已有数据库上重复迁移，以及原有接口不受影响。
 
 ## 构建
 
